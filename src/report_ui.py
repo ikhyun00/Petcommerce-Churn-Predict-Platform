@@ -145,7 +145,7 @@ def _render_negative_sales_mode_notice(mode: str):
     )
 
 
-def _build_exec_summary(high_ratio, expected_loss, refund_rate, top_seg, top_cat):
+def _build_exec_summary(high_ratio, expected_loss, refund_rate, top_seg, top_cat, top_cat_gap=None):
     lines = [
         f"고위험 고객 비율은 {high_ratio:.1f}%로, 단기 리텐션 개입이 필요한 수준입니다.",
         f"고위험 고객 기준 예상 이탈 매출은 {_fmt_currency(expected_loss)}입니다.",
@@ -153,9 +153,12 @@ def _build_exec_summary(high_ratio, expected_loss, refund_rate, top_seg, top_cat
     if refund_rate > 0:
         lines.append(f"환불률은 {refund_rate*100:.1f}%로, 상품/배송/품질 이슈를 병행 점검할 필요가 있습니다.")
     if top_seg and top_seg != "-":
-        lines.append(f"고객군 기준 우선 관리 세그먼트는 {top_seg}입니다.")
+        lines.append(f"고객군 중에서는 {top_seg}의 평균 위험 점수가 가장 높아 우선 관리가 필요합니다.")
     if top_cat and top_cat != "-":
-        lines.append(f"카테고리 기준으로는 {top_cat} 영역의 위험도가 가장 높습니다.")
+        if top_cat_gap is not None and top_cat_gap < 3:
+            lines.append(f"카테고리 간 위험도 차이는 크지 않습니다. 가장 높은 {top_cat}도 다음 카테고리와 {top_cat_gap:.1f}점 차이입니다.")
+        else:
+            lines.append(f"카테고리 기준으로는 {top_cat} 영역의 위험도가 가장 높습니다.")
     return lines[:4]
 
 
@@ -1067,7 +1070,7 @@ def _build_ml_easy_insights(df: pd.DataFrame) -> list[str]:
 
     return [
         f"지금 바로 관리가 필요한 고객은 {critical_cnt:,}명이고, 추가로 관리가 필요한 고객은 {high_cnt:,}명입니다.",
-        f"최근 90일 이상 구매가 없는 위험 고객은 {overdue_90:,}명으로, 휴면 복귀 메시지를 먼저 보내는 것이 좋습니다.",
+        f"이 중 최근 90일 이상 구매가 없는 고객은 {overdue_90:,}명으로, 쿠폰·알림을 보낼 때 휴면 복귀 문구를 함께 담는 것이 좋습니다.",
         f"매출 영향이 큰 상위 10명만 먼저 관리해도 {_fmt_currency(top10_protect)} 수준의 방어 기회를 볼 수 있고, 가장 추천되는 액션은 '{top_action}'입니다.",
     ]
 
@@ -1077,7 +1080,18 @@ def _prepare_ml_action_counts(df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame()
     tmp = df.copy()
     tmp["추천액션"] = tmp.apply(_ml_action_label, axis=1)
-    out = tmp.groupby("추천액션").size().reset_index(name="고객수").sort_values("고객수", ascending=False)
+    # 대상 고객 수가 아니라 긴급도 순으로 정렬한다.
+    # '일반 CRM 유지'는 안정 고객용이라 위험 고객 액션 목록에서 제외한다.
+    urgency_order = [
+        "쿠폰 발송 + 재구매 알림",
+        "재구매 알림 발송",
+        "휴면 복귀 메시지 발송",
+        "관심상품 재노출",
+    ]
+    out = tmp.groupby("추천액션").size().reset_index(name="고객수")
+    out = out[out["추천액션"].isin(urgency_order)].copy()
+    out["_rank"] = out["추천액션"].map({name: i for i, name in enumerate(urgency_order)})
+    out = out.sort_values("_rank").drop(columns="_rank").reset_index(drop=True)
     return out
 
 
@@ -1394,12 +1408,18 @@ def report_step(df_std: pd.DataFrame, user_key: str = "guest"):
     expected_loss = int(kpi.get("expected_loss", 0) or 0)
 
     top_seg_name = "-"
-    if isinstance(seg, pd.DataFrame) and not seg.empty and {"세그먼트", "인원"}.issubset(seg.columns):
+    if isinstance(seg, pd.DataFrame) and not seg.empty and {"세그먼트", "평균위험"}.issubset(seg.columns):
+        top_seg_name = str(seg.sort_values("평균위험", ascending=False).iloc[0]["세그먼트"])
+    elif isinstance(seg, pd.DataFrame) and not seg.empty and {"세그먼트", "인원"}.issubset(seg.columns):
         top_seg_name = str(seg.sort_values("인원", ascending=False).iloc[0]["세그먼트"])
 
     top_cat_name = "-"
+    top_cat_gap = None
     if isinstance(cat, pd.DataFrame) and not cat.empty and {"카테고리", "위험"}.issubset(cat.columns):
-        top_cat_name = str(cat.sort_values("위험", ascending=False).iloc[0]["카테고리"])
+        cat_sorted = cat.sort_values("위험", ascending=False)
+        top_cat_name = str(cat_sorted.iloc[0]["카테고리"])
+        if len(cat_sorted) >= 2:
+            top_cat_gap = float(cat_sorted.iloc[0]["위험"]) - float(cat_sorted.iloc[1]["위험"])
 
     high_cnt = 0
     if isinstance(rfm_df, pd.DataFrame) and not rfm_df.empty and "위험도" in rfm_df.columns:
@@ -1447,18 +1467,23 @@ def report_step(df_std: pd.DataFrame, user_key: str = "guest"):
 
     with tab_overview:
         section_header("한눈에 보는 현황", "핵심 지표와 우선 대응 포인트를 먼저 정리했습니다.")
+        st.markdown(
+            '<div class="hint">요약 탭의 위험도는 구매 기록(최근 구매일·구매 빈도·구매 금액)으로 계산한 점수 기준이에요. '
+            '실제로 먼저 챙길 고객 명단은 ML 이탈예측 탭에서 확인하세요.</div>',
+            unsafe_allow_html=True,
+        )
         c1, c2, c3, c4 = st.columns(4)
         with c1:
-            metric_card("고위험 고객 비율", f"{high_ratio:.1f}%", f"고위험 고객 {_fmt_int(high_cnt)}명")
+            metric_card("고위험 고객 비율", f"{high_ratio:.1f}%", f"구매 기록 점수 70점 이상 · {_fmt_int(high_cnt)}명")
         with c2:
             metric_card("평균 위험 점수", f"{avg_risk:.0f}점", "100점 만점 · 70점 이상이면 고위험")
         with c3:
-            metric_card("예상 이탈 매출", _fmt_currency(expected_loss), "고위험 고객 기준 추정 손실")
+            metric_card("예상 이탈 매출", _fmt_currency(expected_loss), "구매 기록 점수 고위험 고객 기준 추정 손실")
         with c4:
             metric_card("환불률", f"{refund_rate*100:.1f}%", "상품·배송·품질 이슈 점검 지표")
 
         _render_negative_sales_mode_notice(negative_sales_mode)
-        insight_box("핵심 요약", _build_exec_summary(high_ratio, expected_loss, refund_rate, top_seg_name, top_cat_name), tone="info")
+        insight_box("핵심 요약", _build_exec_summary(high_ratio, expected_loss, refund_rate, top_seg_name, top_cat_name, top_cat_gap), tone="info")
 
         g1, g2 = st.columns([1, 1])
         with g1:
@@ -1505,14 +1530,16 @@ def report_step(df_std: pd.DataFrame, user_key: str = "guest"):
                 st.info("카테고리 위험도 데이터가 없습니다.")
 
         if isinstance(rfm_df, pd.DataFrame) and not rfm_df.empty and {"Recency", "Monetary", "위험도"}.issubset(rfm_df.columns):
+            scatter_df = rfm_df.sample(min(len(rfm_df), 1500), random_state=42).copy()
+            scatter_df["위험도"] = scatter_df["위험도"].map({"High": "고위험", "Medium": "주의", "Low": "안정"}).fillna(scatter_df["위험도"])
             fig = px.scatter(
-                rfm_df.sample(min(len(rfm_df), 1500), random_state=42),
+                scatter_df,
                 x="Recency",
                 y="Monetary",
                 color="위험도",
                 opacity=0.7,
-                color_discrete_map={"High": COLORS["danger"], "Medium": COLORS["warning"], "Low": "#A5B4FC"},
-                category_orders={"위험도": ["High", "Medium", "Low"]},
+                color_discrete_map={"고위험": COLORS["danger"], "주의": COLORS["warning"], "안정": "#A5B4FC"},
+                category_orders={"위험도": ["고위험", "주의", "안정"]},
                 labels={"Recency": "마지막 구매 후 경과일", "Monetary": "누적 구매금액", "위험도": "위험도"},
             )
             chart_card("고객 가치와 최근 구매 시점", fig, "오른쪽 위는 구매가 오래 끊겼지만 가치가 큰 고객입니다. 이탈하면 영향이 가장 큽니다.")
@@ -1698,9 +1725,9 @@ def report_step(df_std: pd.DataFrame, user_key: str = "guest"):
 
         s1, s2, s3 = st.columns(3)
         with s1:
-            metric_card("이탈 위험 고객", f"{high_risk_count:,}명", "그룹 안 위험도 상위 30%")
+            metric_card("이탈 위험 고객", f"{high_risk_count:,}명", "ML 모델 예측 · 고객 그룹 안 이탈 확률 상위 30%")
         with s2:
-            metric_card("즉시 관리 필요", f"{critical_count:,}명", "위험도 상위 10% · 쿠폰·알림 우선")
+            metric_card("즉시 관리 필요", f"{critical_count:,}명", "ML 모델 예측 · 고객 그룹 안 이탈 확률 상위 10%")
         with s3:
             metric_card("방어 가능 매출", _fmt_currency(protectable_sales), "이탈 위험 고객의 30일 기대 매출")
 
