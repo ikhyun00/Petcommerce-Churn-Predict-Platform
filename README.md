@@ -40,7 +40,7 @@ Streamlit을 이용하여 고객·카테고리 이탈 예측, 고객 분석 및 
 # 2. Dataset
 
 ### 데이터 구성
-원본: Kaggle Pet Store eCommerce Dataset (2020.12~2021.12, 거래 25,065건)
+원본: [Kaggle Pet Store eCommerce Dataset](https://www.kaggle.com/datasets/mohammedhosen/ecommerce-datasets) (2020.12~2021.12, 거래 25,065건)
 "Kaggle 펫 스토어 거래 데이터를 국내형으로 변환(구매 행동 유지, 금액·지역·채널만 국내 통계 반영)"
 
 원천 데이터 주요 컬럼
